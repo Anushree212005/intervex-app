@@ -1,7 +1,6 @@
 import { Router, Request, Response } from 'express';
 import crypto from 'crypto';
 import {
-  initDb,
   createUser,
   getUserWithPasswordByEmail,
   getUserWithPasswordById,
@@ -10,7 +9,6 @@ import {
   updateUserPreferences,
   createAuthSession,
   deleteAllUserAuthSessions,
-  cleanupExpiredAuthSessions,
   createPasswordResetToken,
   verifyAndConsumePasswordResetToken,
   createEmailVerificationCode,
@@ -32,7 +30,7 @@ import {
   addPrepMessage,
   listPrepMessages,
   clearPrepMessages,
-} from './db.js';
+} from './db.ts';
 import {
   hashPassword,
   verifyPassword,
@@ -54,7 +52,7 @@ import {
   SESSION_TTL_MS,
   PASSWORD_RESET_TTL_MS,
   EMAIL_VERIFICATION_TTL_MS,
-} from './auth.js';
+} from './auth.ts';
 import {
   checkAIHealth,
   getActiveAIConfig,
@@ -67,14 +65,10 @@ import {
   askInterviewPrepAI,
   formatAIErrorMessage,
   isValidApiKey,
-} from './ai.js';
-import { SessionConfig, SpeakingMetrics, ExperienceLevel, UserPreferences } from './types.js';
+} from './ai.ts';
+import { SessionConfig, SpeakingMetrics, ExperienceLevel, UserPreferences } from './types.ts';
 
 export const apiRouter = Router();
-
-// Ensure DB & migrations are initialized
-initDb();
-cleanupExpiredAuthSessions();
 
 // Apply CSRF protection across API cookie mutations
 apiRouter.use(verifyCsrfRequest);
@@ -114,7 +108,7 @@ apiRouter.post('/auth/register', authStrictLimiter, async (req: Request, res: Re
     if (pwdErr) return res.status(400).json({ error: pwdErr });
 
     const normalizedEmail = emailCheck.normalizedEmail;
-    const existing = getUserWithPasswordByEmail(normalizedEmail);
+    const existing = await getUserWithPasswordByEmail(normalizedEmail);
     if (existing) {
       return res.status(409).json({
         error: 'An account with this email address already exists.',
@@ -130,10 +124,11 @@ apiRouter.post('/auth/register', authStrictLimiter, async (req: Request, res: Re
     const requireOtpVerification = isEmailDeliveryConfigured();
     const passwordHash = await hashPassword(password);
     const userId = 'usr_' + crypto.randomUUID();
-    const user = createUser({
+    const user = await createUser({
       id: userId,
       email: normalizedEmail,
       passwordHash,
+      authProvider: 'password',
       fullName: String(fullName).trim(),
       roleTitle: typeof roleTitle === 'string' ? roleTitle.trim().slice(0, 120) : null,
       experienceLevel: safeLevel,
@@ -145,7 +140,7 @@ apiRouter.post('/auth/register', authStrictLimiter, async (req: Request, res: Re
       const codeHash = hashToken(`verify:${user.id}:${otpCode}`);
       const expiresAt = new Date(Date.now() + EMAIL_VERIFICATION_TTL_MS).toISOString();
 
-      createEmailVerificationCode({
+      await createEmailVerificationCode({
         id: 'ev_' + crypto.randomUUID(),
         userId: user.id,
         codeHash,
@@ -159,7 +154,7 @@ apiRouter.post('/auth/register', authStrictLimiter, async (req: Request, res: Re
       });
 
       if (!sendRes.delivered) {
-        deleteUser(user.id);
+        await deleteUser(user.id);
         return res.status(503).json({
           error: 'Could not deliver the verification email right now. Please verify your email address or try again shortly.',
         });
@@ -176,7 +171,7 @@ apiRouter.post('/auth/register', authStrictLimiter, async (req: Request, res: Re
     const tokenHash = hashToken(rawToken);
     const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
 
-    createAuthSession({
+    await createAuthSession({
       id: 'sess_' + crypto.randomUUID(),
       userId: user.id,
       tokenHash,
@@ -203,9 +198,15 @@ apiRouter.post('/auth/login', authStrictLimiter, async (req: Request, res: Respo
       return res.status(400).json({ error: 'Password is required.' });
     }
 
-    const record = getUserWithPasswordByEmail(String(email));
+    const record = await getUserWithPasswordByEmail(String(email));
     if (!record) {
       return res.status(401).json({ error: 'Invalid email address or password.' });
+    }
+
+    if (!record.passwordHash) {
+      return res.status(401).json({
+        error: 'This account uses Google Sign-In. Please continue with Google.',
+      });
     }
 
     const valid = await verifyPassword(password, record.passwordHash);
@@ -218,7 +219,7 @@ apiRouter.post('/auth/login', authStrictLimiter, async (req: Request, res: Respo
       const codeHash = hashToken(`verify:${record.user.id}:${otpCode}`);
       const expiresAt = new Date(Date.now() + EMAIL_VERIFICATION_TTL_MS).toISOString();
 
-      createEmailVerificationCode({
+      await createEmailVerificationCode({
         id: 'ev_' + crypto.randomUUID(),
         userId: record.user.id,
         codeHash,
@@ -242,7 +243,7 @@ apiRouter.post('/auth/login', authStrictLimiter, async (req: Request, res: Respo
     const tokenHash = hashToken(rawToken);
     const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
 
-    createAuthSession({
+    await createAuthSession({
       id: 'sess_' + crypto.randomUUID(),
       userId: record.user.id,
       tokenHash,
@@ -258,7 +259,7 @@ apiRouter.post('/auth/login', authStrictLimiter, async (req: Request, res: Respo
   }
 });
 
-apiRouter.post('/auth/verify-email', authStrictLimiter, (req: Request, res: Response) => {
+apiRouter.post('/auth/verify-email', authStrictLimiter, async (req: Request, res: Response) => {
   try {
     const { email, code } = req.body || {};
     const emailErr = validateEmail(email);
@@ -271,13 +272,13 @@ apiRouter.post('/auth/verify-email', authStrictLimiter, (req: Request, res: Resp
       return res.status(400).json({ error: 'Please enter the 6-digit verification code sent to your email.' });
     }
 
-    const record = getUserWithPasswordByEmail(String(email));
+    const record = await getUserWithPasswordByEmail(String(email));
     if (!record) {
       return res.status(400).json({ error: 'Invalid verification code or email address.' });
     }
 
     const codeHash = hashToken(`verify:${record.user.id}:${cleanCode}`);
-    const verified = verifyAndConsumeEmailCode(record.user.id, codeHash);
+    const verified = await verifyAndConsumeEmailCode(record.user.id, codeHash);
     if (!verified) {
       return res.status(400).json({
         error: 'Invalid or expired verification code. Please check the code or request a new one.',
@@ -288,7 +289,7 @@ apiRouter.post('/auth/verify-email', authStrictLimiter, (req: Request, res: Resp
     const tokenHash = hashToken(rawToken);
     const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
 
-    createAuthSession({
+    await createAuthSession({
       id: 'sess_' + crypto.randomUUID(),
       userId: record.user.id,
       tokenHash,
@@ -312,13 +313,13 @@ apiRouter.post('/auth/resend-verification', authStrictLimiter, async (req: Reque
       return res.status(400).json({ error: emailErr });
     }
 
-    const record = getUserWithPasswordByEmail(String(email));
+    const record = await getUserWithPasswordByEmail(String(email));
     if (record && !record.emailVerified && isEmailDeliveryConfigured()) {
       const otpCode = crypto.randomInt(100000, 1000000).toString();
       const codeHash = hashToken(`verify:${record.user.id}:${otpCode}`);
       const expiresAt = new Date(Date.now() + EMAIL_VERIFICATION_TTL_MS).toISOString();
 
-      createEmailVerificationCode({
+      await createEmailVerificationCode({
         id: 'ev_' + crypto.randomUUID(),
         userId: record.user.id,
         codeHash,
@@ -342,9 +343,9 @@ apiRouter.post('/auth/resend-verification', authStrictLimiter, async (req: Reque
   }
 });
 
-apiRouter.post('/auth/logout', (req: Request, res: Response) => {
+apiRouter.post('/auth/logout', async (req: Request, res: Response) => {
   try {
-    revokeRequestSession(req, res);
+    await revokeRequestSession(req, res);
     res.json({ success: true });
   } catch {
     clearSessionCookie(res, req);
@@ -364,15 +365,15 @@ apiRouter.post('/auth/forgot-password', authStrictLimiter, async (req: Request, 
       return res.status(400).json({ error: emailErr });
     }
 
-    const record = getUserWithPasswordByEmail(String(email));
+    const record = await getUserWithPasswordByEmail(String(email));
     let emailConfigured = isEmailDeliveryConfigured();
 
-    if (record) {
+    if (record && record.passwordHash) {
       const rawResetToken = generateOpaqueToken(24);
       const tokenHash = hashToken(rawResetToken);
       const expiresAt = new Date(Date.now() + PASSWORD_RESET_TTL_MS).toISOString();
 
-      createPasswordResetToken({
+      await createPasswordResetToken({
         id: 'rst_' + crypto.randomUUID(),
         userId: record.user.id,
         tokenHash,
@@ -418,7 +419,7 @@ apiRouter.post('/auth/reset-password', authStrictLimiter, async (req: Request, r
     if (pwdErr) return res.status(400).json({ error: pwdErr });
 
     const tokenHash = hashToken(token.trim());
-    const userId = verifyAndConsumePasswordResetToken(tokenHash);
+    const userId = await verifyAndConsumePasswordResetToken(tokenHash);
     if (!userId) {
       return res.status(400).json({
         error: 'This password reset link is invalid or has expired. Please request a new one.',
@@ -426,8 +427,8 @@ apiRouter.post('/auth/reset-password', authStrictLimiter, async (req: Request, r
     }
 
     const newHash = await hashPassword(newPassword);
-    updateUserPassword(userId, newHash);
-    deleteAllUserAuthSessions(userId);
+    await updateUserPassword(userId, newHash);
+    await deleteAllUserAuthSessions(userId);
     clearSessionCookie(res, req);
 
     res.json({
@@ -448,7 +449,7 @@ apiRouter.get('/profile', requireAuth, (req: Request, res: Response) => {
   res.json({ user: req.authUser });
 });
 
-apiRouter.put('/profile', requireAuth, (req: Request, res: Response) => {
+apiRouter.put('/profile', requireAuth, async (req: Request, res: Response) => {
   try {
     const { fullName, roleTitle, experienceLevel, bio } = req.body || {};
 
@@ -475,7 +476,7 @@ apiRouter.put('/profile', requireAuth, (req: Request, res: Response) => {
       return res.status(400).json({ error: 'Bio must be under 600 characters.' });
     }
 
-    const updated = updateUserProfile(req.authUser!.id, {
+    const updated = await updateUserProfile(req.authUser!.id, {
       fullName: fullName !== undefined ? String(fullName) : undefined,
       roleTitle: roleTitle !== undefined ? (roleTitle ? String(roleTitle) : null) : undefined,
       experienceLevel: safeLevel,
@@ -503,9 +504,15 @@ apiRouter.put('/profile/password', requireAuth, async (req: Request, res: Respon
     const pwdErr = validatePasswordStrength(newPassword);
     if (pwdErr) return res.status(400).json({ error: pwdErr });
 
-    const record = getUserWithPasswordById(req.authUser!.id);
+    const record = await getUserWithPasswordById(req.authUser!.id);
     if (!record) {
       return res.status(404).json({ error: 'Account not found.' });
+    }
+
+    if (!record.passwordHash) {
+      return res.status(400).json({
+        error: 'Password management is handled by your Google account.',
+      });
     }
 
     const matches = await verifyPassword(currentPassword, record.passwordHash);
@@ -514,9 +521,9 @@ apiRouter.put('/profile/password', requireAuth, async (req: Request, res: Respon
     }
 
     const newHash = await hashPassword(newPassword);
-    updateUserPassword(req.authUser!.id, newHash);
+    await updateUserPassword(req.authUser!.id, newHash);
     // Keep current session valid while revoking any older devices
-    deleteAllUserAuthSessions(req.authUser!.id, req.sessionTokenHash);
+    await deleteAllUserAuthSessions(req.authUser!.id, req.sessionTokenHash);
 
     res.json({ success: true, message: 'Password updated successfully.' });
   } catch (err: any) {
@@ -525,7 +532,7 @@ apiRouter.put('/profile/password', requireAuth, async (req: Request, res: Respon
   }
 });
 
-apiRouter.put('/profile/preferences', requireAuth, (req: Request, res: Response) => {
+apiRouter.put('/profile/preferences', requireAuth, async (req: Request, res: Response) => {
   try {
     const body = req.body || {};
     const partial: Partial<UserPreferences> = {};
@@ -543,7 +550,7 @@ apiRouter.put('/profile/preferences', requireAuth, (req: Request, res: Response)
       partial.defaultCameraMode = body.defaultCameraMode;
     }
 
-    const updated = updateUserPreferences(req.authUser!.id, partial);
+    const updated = await updateUserPreferences(req.authUser!.id, partial);
     if (!updated) {
       return res.status(404).json({ error: 'User not found.' });
     }
@@ -570,52 +577,62 @@ apiRouter.get('/ai/health', async (_req: Request, res: Response) => {
   }
 });
 
-apiRouter.get('/ai/config', requireAuth, (_req: Request, res: Response) => {
-  const config = getActiveAIConfig();
-  res.json({
-    provider: config.provider,
-    baseUrl: config.baseUrl,
-    model: config.model,
-    hasApiKey: Boolean(config.apiKey),
-    hasGeminiKey: isValidApiKey(process.env.GEMINI_API_KEY),
-  });
+apiRouter.get('/ai/config', requireAuth, async (_req: Request, res: Response) => {
+  try {
+    const config = await getActiveAIConfig();
+    res.json({
+      provider: config.provider,
+      baseUrl: config.baseUrl,
+      model: config.model,
+      hasApiKey: Boolean(config.apiKey),
+      hasGeminiKey: isValidApiKey(process.env.GEMINI_API_KEY),
+    });
+  } catch (err: any) {
+    console.error('[Intervex AI] Config fetch error:', err.message);
+    res.status(500).json({ error: 'Failed to load AI configuration.' });
+  }
 });
 
-apiRouter.post('/ai/config', requireAuth, (req: Request, res: Response) => {
-  const { provider, baseUrl, model, apiKey } = req.body || {};
+apiRouter.post('/ai/config', requireAuth, async (req: Request, res: Response) => {
+  try {
+    const { provider, baseUrl, model, apiKey } = req.body || {};
 
-  if (provider && ['local', 'gemini'].includes(provider)) {
-    setSetting('ai_provider', provider);
-  }
-  if (typeof baseUrl === 'string' && baseUrl.trim()) {
-    try {
-      const parsed = new URL(baseUrl.trim());
-      if (!['http:', 'https:'].includes(parsed.protocol)) {
-        return res.status(400).json({ error: 'Base URL must use http or https protocol.' });
-      }
-      setSetting('ai_base_url', baseUrl.trim());
-    } catch {
-      return res.status(400).json({ error: 'Invalid AI endpoint URL format.' });
+    if (provider && ['local', 'gemini'].includes(provider)) {
+      await setSetting('ai_provider', provider);
     }
-  }
-  if (typeof model === 'string' && model.trim()) {
-    setSetting('ai_model', model.trim().slice(0, 120));
-  }
-  if (typeof apiKey === 'string') {
-    setSetting('ai_api_key', apiKey.trim());
-  }
+    if (typeof baseUrl === 'string' && baseUrl.trim()) {
+      try {
+        const parsed = new URL(baseUrl.trim());
+        if (!['http:', 'https:'].includes(parsed.protocol)) {
+          return res.status(400).json({ error: 'Base URL must use http or https protocol.' });
+        }
+        await setSetting('ai_base_url', baseUrl.trim());
+      } catch {
+        return res.status(400).json({ error: 'Invalid AI endpoint URL format.' });
+      }
+    }
+    if (typeof model === 'string' && model.trim()) {
+      await setSetting('ai_model', model.trim().slice(0, 120));
+    }
+    if (typeof apiKey === 'string') {
+      await setSetting('ai_api_key', apiKey.trim());
+    }
 
-  const updated = getActiveAIConfig();
-  res.json({
-    success: true,
-    config: {
-      provider: updated.provider,
-      baseUrl: updated.baseUrl,
-      model: updated.model,
-      hasApiKey: Boolean(updated.apiKey),
-      hasGeminiKey: isValidApiKey(process.env.GEMINI_API_KEY),
-    },
-  });
+    const updated = await getActiveAIConfig();
+    res.json({
+      success: true,
+      config: {
+        provider: updated.provider,
+        baseUrl: updated.baseUrl,
+        model: updated.model,
+        hasApiKey: Boolean(updated.apiKey),
+        hasGeminiKey: isValidApiKey(process.env.GEMINI_API_KEY),
+      },
+    });
+  } catch (err: any) {
+    console.error('[Intervex AI] Config update error:', err.message);
+    res.status(500).json({ error: 'Failed to update AI configuration.' });
+  }
 });
 
 apiRouter.post('/ai/transcribe', requireAuth, aiOperationsLimiter, async (req: Request, res: Response) => {
@@ -666,9 +683,9 @@ apiRouter.post('/ai/parse-resume', requireAuth, aiOperationsLimiter, async (req:
   }
 });
 
-apiRouter.get('/ai/prep-history', requireAuth, (req: Request, res: Response) => {
+apiRouter.get('/ai/prep-history', requireAuth, async (req: Request, res: Response) => {
   try {
-    const messages = listPrepMessages(req.authUser!.id, 40);
+    const messages = await listPrepMessages(req.authUser!.id, 40);
     res.json({ messages });
   } catch (err: any) {
     console.error('[Intervex AI] Prep history load error:', err.message);
@@ -676,9 +693,9 @@ apiRouter.get('/ai/prep-history', requireAuth, (req: Request, res: Response) => 
   }
 });
 
-apiRouter.delete('/ai/prep-history', requireAuth, (req: Request, res: Response) => {
+apiRouter.delete('/ai/prep-history', requireAuth, async (req: Request, res: Response) => {
   try {
-    clearPrepMessages(req.authUser!.id);
+    await clearPrepMessages(req.authUser!.id);
     res.json({ success: true });
   } catch (err: any) {
     console.error('[Intervex AI] Prep history clear error:', err.message);
@@ -704,7 +721,7 @@ apiRouter.post('/ai/prep-ask', requireAuth, aiOperationsLimiter, async (req: Req
     const safeLevel = validLevels.includes(experienceLevel) ? (experienceLevel as ExperienceLevel) : undefined;
 
     const userId = req.authUser!.id;
-    const recentEntries = listPrepMessages(userId, 8);
+    const recentEntries = await listPrepMessages(userId, 8);
     const conversationHistory = recentEntries.map((entry) => ({
       role: entry.role,
       content:
@@ -722,7 +739,7 @@ apiRouter.post('/ai/prep-ask', requireAuth, aiOperationsLimiter, async (req: Req
       history: conversationHistory,
     });
 
-    const userEntry = addPrepMessage({
+    const userEntry = await addPrepMessage({
       id: 'prep_u_' + crypto.randomUUID(),
       userId,
       role: 'user',
@@ -732,7 +749,7 @@ apiRouter.post('/ai/prep-ask', requireAuth, aiOperationsLimiter, async (req: Req
       createdAt: new Date().toISOString(),
     });
 
-    const assistantEntry = addPrepMessage({
+    const assistantEntry = await addPrepMessage({
       id: 'prep_a_' + crypto.randomUUID(),
       userId,
       role: 'assistant',
@@ -760,9 +777,9 @@ apiRouter.post('/ai/prep-ask', requireAuth, aiOperationsLimiter, async (req: Req
 // 4. User-Scoped Interview & Analytics Routes
 // ==========================================
 
-apiRouter.get('/performance-summary', requireAuth, (req: Request, res: Response) => {
+apiRouter.get('/performance-summary', requireAuth, async (req: Request, res: Response) => {
   try {
-    const summary = getPerformanceSummary(req.authUser!.id);
+    const summary = await getPerformanceSummary(req.authUser!.id);
     res.json(summary);
   } catch (err: any) {
     console.error('[Intervex] Performance summary error:', err.message);
@@ -770,14 +787,14 @@ apiRouter.get('/performance-summary', requireAuth, (req: Request, res: Response)
   }
 });
 
-apiRouter.get('/sessions', requireAuth, (req: Request, res: Response) => {
+apiRouter.get('/sessions', requireAuth, async (req: Request, res: Response) => {
   try {
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit as string) || 20));
     const offset = Math.max(0, parseInt(req.query.offset as string) || 0);
     const status = req.query.status as string | undefined;
     const search = req.query.search as string | undefined;
 
-    const data = listSessions({
+    const data = await listSessions({
       userId: req.authUser!.id,
       limit,
       offset,
@@ -875,7 +892,7 @@ apiRouter.post('/sessions', requireAuth, aiOperationsLimiter, async (req: Reques
 
     const userId = req.authUser!.id;
     const sessionId = 'session_' + crypto.randomUUID();
-    const session = createSession(sessionId, config, userId);
+    const session = await createSession(sessionId, config, userId);
 
     try {
       const generated = await generateQuestion({
@@ -897,12 +914,12 @@ apiRouter.post('/sessions', requireAuth, aiOperationsLimiter, async (req: Reques
         createdAt: new Date().toISOString(),
       };
 
-      addQuestion(question);
+      await addQuestion(question);
 
-      const fullSession = getSession(sessionId, userId);
+      const fullSession = await getSession(sessionId, userId);
       res.status(201).json(fullSession);
     } catch (aiErr: any) {
-      deleteSession(sessionId, userId);
+      await deleteSession(sessionId, userId);
       return res.status(503).json({
         error: `AI Question Generation Failed: ${aiErr.message || 'AI service unavailable.'}`,
         details: 'Ensure your local AI server (LM Studio / Ollama) is running or switch to Gemini in Settings.',
@@ -914,9 +931,9 @@ apiRouter.post('/sessions', requireAuth, aiOperationsLimiter, async (req: Reques
   }
 });
 
-apiRouter.get('/sessions/:id', requireAuth, (req: Request, res: Response) => {
+apiRouter.get('/sessions/:id', requireAuth, async (req: Request, res: Response) => {
   try {
-    const session = getSession(req.params.id, req.authUser!.id);
+    const session = await getSession(req.params.id, req.authUser!.id);
     if (!session) {
       return res.status(404).json({ error: 'Interview session not found.' });
     }
@@ -1000,7 +1017,7 @@ apiRouter.post('/sessions/:id/submit-answer', requireAuth, aiOperationsLimiter, 
       return res.status(400).json({ error: 'userAnswer exceeds 20,000 characters limit.' });
     }
 
-    const session = getSession(sessionId, userId);
+    const session = await getSession(sessionId, userId);
     if (!session) {
       return res.status(404).json({ error: 'Session not found.' });
     }
@@ -1031,7 +1048,7 @@ apiRouter.post('/sessions/:id/submit-answer', requireAuth, aiOperationsLimiter, 
 
     const sanitizedMetrics = sanitizeSpeakingMetrics(speakingMetrics);
 
-    updateQuestionAnswer(
+    await updateQuestionAnswer(
       questionId,
       userAnswer.trim(),
       answeredAt,
@@ -1067,11 +1084,11 @@ apiRouter.post('/sessions/:id/submit-answer', requireAuth, aiOperationsLimiter, 
         createdAt: new Date().toISOString(),
       };
 
-      addQuestion(followUpQuestionData);
+      await addQuestion(followUpQuestionData);
       followUpCreated = followUpQuestionData;
     }
 
-    const updatedSession = getSession(sessionId, userId);
+    const updatedSession = await getSession(sessionId, userId);
 
     res.json({
       success: true,
@@ -1089,7 +1106,7 @@ apiRouter.post('/sessions/:id/next-question', requireAuth, aiOperationsLimiter, 
   try {
     const sessionId = req.params.id;
     const userId = req.authUser!.id;
-    const session = getSession(sessionId, userId);
+    const session = await getSession(sessionId, userId);
 
     if (!session) {
       return res.status(404).json({ error: 'Session not found.' });
@@ -1136,8 +1153,8 @@ apiRouter.post('/sessions/:id/next-question', requireAuth, aiOperationsLimiter, 
       createdAt: new Date().toISOString(),
     };
 
-    addQuestion(newQuestion);
-    const updatedSession = getSession(sessionId, userId);
+    await addQuestion(newQuestion);
+    const updatedSession = await getSession(sessionId, userId);
 
     res.json({
       question: newQuestion,
@@ -1153,7 +1170,7 @@ apiRouter.post('/sessions/:id/complete', requireAuth, aiOperationsLimiter, async
   try {
     const sessionId = req.params.id;
     const userId = req.authUser!.id;
-    const session = getSession(sessionId, userId);
+    const session = await getSession(sessionId, userId);
 
     if (!session) {
       return res.status(404).json({ error: 'Session not found.' });
@@ -1179,10 +1196,10 @@ apiRouter.post('/sessions/:id/complete', requireAuth, aiOperationsLimiter, async
       });
     }
 
-    const speakingSummary = aggregateSpeakingSummary(sessionId);
+    const speakingSummary = await aggregateSpeakingSummary(sessionId);
     finalReport.speakingSummary = speakingSummary;
 
-    completeSession(
+    await completeSession(
       sessionId,
       finalReport.totalScore,
       finalReport.averageScore,
@@ -1190,7 +1207,7 @@ apiRouter.post('/sessions/:id/complete', requireAuth, aiOperationsLimiter, async
       speakingSummary
     );
 
-    const finalizedSession = getSession(sessionId, userId);
+    const finalizedSession = await getSession(sessionId, userId);
     res.json({
       success: true,
       report: finalReport,
@@ -1202,9 +1219,9 @@ apiRouter.post('/sessions/:id/complete', requireAuth, aiOperationsLimiter, async
   }
 });
 
-apiRouter.delete('/sessions/:id', requireAuth, (req: Request, res: Response) => {
+apiRouter.delete('/sessions/:id', requireAuth, async (req: Request, res: Response) => {
   try {
-    const result = deleteSession(req.params.id, req.authUser!.id);
+    const result = await deleteSession(req.params.id, req.authUser!.id);
     if (result.changes === 0) {
       return res.status(404).json({ error: 'Session not found.' });
     }
@@ -1218,7 +1235,7 @@ apiRouter.delete('/sessions/:id', requireAuth, (req: Request, res: Response) => 
 apiRouter.post('/sessions/:id/analyze-face', requireAuth, aiOperationsLimiter, async (req: Request, res: Response) => {
   try {
     const sessionId = req.params.id;
-    const session = getSession(sessionId, req.authUser!.id);
+    const session = await getSession(sessionId, req.authUser!.id);
     if (!session) {
       return res.status(404).json({ error: 'Session not found.' });
     }
@@ -1229,9 +1246,9 @@ apiRouter.post('/sessions/:id/analyze-face', requireAuth, aiOperationsLimiter, a
     }
 
     const analysis = await analyzeFacialFrame(image);
-    addFacialAnalysis(sessionId, analysis);
+    await addFacialAnalysis(sessionId, analysis);
 
-    const presenceSummary = getPresenceSummary(sessionId);
+    const presenceSummary = await getPresenceSummary(sessionId);
 
     res.json({
       success: true,
@@ -1256,13 +1273,13 @@ apiRouter.post('/sessions/:id/analyze-face', requireAuth, aiOperationsLimiter, a
   }
 });
 
-apiRouter.get('/sessions/:id/presence', requireAuth, (req: Request, res: Response) => {
+apiRouter.get('/sessions/:id/presence', requireAuth, async (req: Request, res: Response) => {
   try {
-    const session = getSession(req.params.id, req.authUser!.id);
+    const session = await getSession(req.params.id, req.authUser!.id);
     if (!session) {
       return res.status(404).json({ error: 'Session not found.' });
     }
-    const summary = getPresenceSummary(req.params.id);
+    const summary = await getPresenceSummary(req.params.id);
     res.json({ success: true, presenceSummary: summary });
   } catch (err: any) {
     console.error('[Intervex] Get presence error:', err.message);
@@ -1270,17 +1287,17 @@ apiRouter.get('/sessions/:id/presence', requireAuth, (req: Request, res: Respons
   }
 });
 
-apiRouter.post('/sessions/:id/presence-summary', requireAuth, (req: Request, res: Response) => {
+apiRouter.post('/sessions/:id/presence-summary', requireAuth, async (req: Request, res: Response) => {
   try {
     const sessionId = req.params.id;
-    const session = getSession(sessionId, req.authUser!.id);
+    const session = await getSession(sessionId, req.authUser!.id);
     if (!session) {
       return res.status(404).json({ error: 'Session not found.' });
     }
 
     const { presenceSummary } = req.body || {};
     if (presenceSummary) {
-      savePresenceSummary(sessionId, presenceSummary);
+      await savePresenceSummary(sessionId, presenceSummary);
     }
     res.json({ success: true, message: 'Presence summary saved to session.' });
   } catch (err: any) {

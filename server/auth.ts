@@ -3,8 +3,14 @@ import dns from 'dns/promises';
 import nodemailer from 'nodemailer';
 import { promisify } from 'util';
 import { Request, Response, NextFunction } from 'express';
-import { getAuthSessionUser, deleteAuthSessionByTokenHash } from './db.js';
-import { User } from './types.js';
+import type { DecodedIdToken } from 'firebase-admin/auth';
+import { adminAuth } from '../src/lib/firebase-admin.ts';
+import {
+  getAuthSessionUser,
+  deleteAuthSessionByTokenHash,
+  getOrCreateFirebaseUser,
+} from './db.ts';
+import { User } from './types.ts';
 
 const scryptAsync = promisify(crypto.scrypt);
 
@@ -18,6 +24,7 @@ declare global {
   namespace Express {
     interface Request {
       authUser?: User;
+      firebaseUser?: DecodedIdToken;
       sessionTokenHash?: string;
     }
   }
@@ -477,43 +484,91 @@ export function extractSessionToken(req: Request): string | null {
 // Authentication & CSRF Middleware
 // ==========================================
 
-export function requireAuth(req: Request, res: Response, next: NextFunction): void {
-  const rawToken = extractSessionToken(req);
-  if (!rawToken) {
-    res.status(401).json({ error: 'Authentication required. Please sign in to continue.' });
-    return;
+function extractBearerToken(req: Request): string | null {
+  const authHeader = req.get('authorization');
+  if (authHeader && authHeader.toLowerCase().startsWith('bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) return bearer;
   }
-
-  const tokenHash = hashToken(rawToken);
-  const user = getAuthSessionUser(tokenHash);
-  if (!user) {
-    clearSessionCookie(res, req);
-    res.status(401).json({ error: 'Your session has expired or is invalid. Please sign in again.' });
-    return;
-  }
-
-  req.authUser = user;
-  req.sessionTokenHash = tokenHash;
-  next();
+  return null;
 }
 
-export function optionalAuth(req: Request, _res: Response, next: NextFunction): void {
-  const rawToken = extractSessionToken(req);
-  if (rawToken) {
-    const tokenHash = hashToken(rawToken);
-    const user = getAuthSessionUser(tokenHash);
-    if (user) {
-      req.authUser = user;
-      req.sessionTokenHash = tokenHash;
+function looksLikeJwt(token: string): boolean {
+  const parts = token.split('.');
+  return parts.length === 3 && parts.every((p) => p.length > 0);
+}
+
+async function resolveAuthenticatedUser(
+  req: Request
+): Promise<{ user: User; firebaseUser?: DecodedIdToken; sessionTokenHash?: string } | null> {
+  const bearerToken = extractBearerToken(req);
+
+  // 1. Firebase Auth ID Token verification (JWT Bearer token)
+  if (bearerToken && looksLikeJwt(bearerToken)) {
+    try {
+      const decoded = await adminAuth.verifyIdToken(bearerToken);
+      const email = decoded.email || `${decoded.uid}@firebase.user`;
+      const user = await getOrCreateFirebaseUser(decoded.uid, email, decoded.name);
+      return { user, firebaseUser: decoded };
+    } catch {
+      // Invalid or expired Firebase token — fall through to check session cookie if present
     }
   }
+
+  // 2. PostgreSQL-backed session token (cookie or opaque Bearer token)
+  const rawToken = extractSessionToken(req);
+  if (rawToken && !looksLikeJwt(rawToken)) {
+    const tokenHash = hashToken(rawToken);
+    const user = await getAuthSessionUser(tokenHash);
+    if (user) {
+      return { user, sessionTokenHash: tokenHash };
+    }
+  }
+
+  return null;
+}
+
+export async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const resolved = await resolveAuthenticatedUser(req);
+    if (!resolved) {
+      if (parseCookies(req.headers.cookie)[SESSION_COOKIE_NAME]) {
+        clearSessionCookie(res, req);
+      }
+      res.status(401).json({
+        error: 'Authentication required. Please sign in to continue.',
+      });
+      return;
+    }
+
+    req.authUser = resolved.user;
+    req.firebaseUser = resolved.firebaseUser;
+    req.sessionTokenHash = resolved.sessionTokenHash;
+    next();
+  } catch (error) {
+    console.error('[Intervex Auth] Middleware error:', error);
+    res.status(500).json({ error: 'Unable to verify authentication right now.' });
+  }
+}
+
+export async function optionalAuth(req: Request, _res: Response, next: NextFunction): Promise<void> {
+  try {
+    const resolved = await resolveAuthenticatedUser(req);
+    if (resolved) {
+      req.authUser = resolved.user;
+      req.firebaseUser = resolved.firebaseUser;
+      req.sessionTokenHash = resolved.sessionTokenHash;
+    }
+  } catch {
+    // Non-blocking for optional auth
+  }
   next();
 }
 
-export function revokeRequestSession(req: Request, res: Response): void {
+export async function revokeRequestSession(req: Request, res: Response): Promise<void> {
   const rawToken = extractSessionToken(req);
-  if (rawToken) {
-    deleteAuthSessionByTokenHash(hashToken(rawToken));
+  if (rawToken && !looksLikeJwt(rawToken)) {
+    await deleteAuthSessionByTokenHash(hashToken(rawToken));
   }
   clearSessionCookie(res, req);
 }
@@ -721,13 +776,19 @@ export async function sendEmailVerificationCode(params: {
   code: string;
 }): Promise<{ delivered: boolean; provider: 'smtp' | 'resend' | 'webhook' | 'unconfigured' }> {
   const { toEmail, fullName, code } = params;
+  const escapedName = fullName
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
   const result = await dispatchEmail({
     toEmail,
     subject: 'Verify your Intervex account email',
     text: `Hi ${fullName},\n\nYour Intervex email verification code is: ${code}\n\nThis code expires in 10 minutes. Enter it on the sign-up screen to activate your account.\n\nIf you did not create an Intervex account, you can safely ignore this email.`,
     html: `<div style="font-family: sans-serif; line-height: 1.5; color: #0f172a;">
       <h2>Verify your Intervex email</h2>
-      <p>Hi ${fullName},</p>
+      <p>Hi ${escapedName},</p>
       <p>Enter this 6-digit verification code to activate your Intervex account:</p>
       <div style="font-size: 28px; font-weight: 800; letter-spacing: 6px; padding: 14px 20px; background: #f1f5f9; border-radius: 10px; display: inline-block; margin: 12px 0;">${code}</div>
       <p style="color: #64748b; font-size: 13px;">This code expires in 10 minutes.</p>

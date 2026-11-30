@@ -1,3 +1,5 @@
+import { signInWithPopup, signOut } from 'firebase/auth';
+import { auth, googleProvider } from './firebase';
 import {
   Session,
   SessionConfig,
@@ -26,14 +28,28 @@ export function setUnauthorizedHandler(handler: (() => void) | null) {
   unauthorizedHandler = handler;
 }
 
+async function resolveBearerToken(): Promise<string | null> {
+  if (auth.currentUser) {
+    try {
+      return await auth.currentUser.getIdToken();
+    } catch {
+      // Fall back to runtimeSessionToken if Firebase token refresh fails
+    }
+  }
+  return runtimeSessionToken;
+}
+
 async function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers || {});
   headers.set('X-Requested-With', 'IntroX-Client');
   if (init.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  if (runtimeSessionToken && !headers.has('Authorization')) {
-    headers.set('Authorization', `Bearer ${runtimeSessionToken}`);
+  if (!headers.has('Authorization')) {
+    const token = await resolveBearerToken();
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
   }
 
   const res = await fetch(input, {
@@ -117,9 +133,27 @@ export const api = {
     return data;
   },
 
+  async signInWithGoogle(): Promise<{ user: User }> {
+    const credential = await signInWithPopup(auth, googleProvider);
+    const idToken = await credential.user.getIdToken(true);
+    const res = await apiFetch('/api/auth/me', {
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.user) {
+      throw new Error(data.error || 'Failed to complete Google sign-in.');
+    }
+    return { user: data.user };
+  },
+
   async logout(): Promise<void> {
     try {
-      await apiFetch('/api/auth/logout', { method: 'POST' });
+      await Promise.allSettled([
+        apiFetch('/api/auth/logout', { method: 'POST' }),
+        auth.currentUser ? signOut(auth) : Promise.resolve(),
+      ]);
     } finally {
       runtimeSessionToken = null;
     }

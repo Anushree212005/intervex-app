@@ -3,8 +3,8 @@ import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
-import { apiRouter } from './server/routes.js';
-import { checkDbHealth } from './server/db.js';
+import { apiRouter } from './server/routes.ts';
+import { checkDbHealth } from './server/db.ts';
 
 dotenv.config();
 
@@ -68,8 +68,8 @@ async function startServer() {
   app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
   // Health probe verifying DB connectivity
-  app.get('/healthz', (_req: Request, res: Response) => {
-    const dbOk = checkDbHealth();
+  app.get('/healthz', async (_req: Request, res: Response) => {
+    const dbOk = await checkDbHealth();
     if (!dbOk) {
       return res.status(503).json({
         status: 'unhealthy',

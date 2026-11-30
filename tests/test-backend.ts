@@ -33,18 +33,18 @@ import {
   clearPrepMessages,
   deleteSession,
   deleteUser,
-} from '../server/db.js';
+} from '../server/db.ts';
 import {
   hashPassword,
   verifyPassword,
   verifyRealEmailAddress,
   generateOpaqueToken,
   hashToken,
-} from '../server/auth.js';
-import { checkAIHealth } from '../server/ai.js';
-import { apiRouter } from '../server/routes.js';
-import { PresenceSummary, SpeakingMetrics } from '../server/types.js';
-import { analyzeSpeakingMetrics } from '../src/utils/speakingAnalysis.js';
+} from '../server/auth.ts';
+import { checkAIHealth } from '../server/ai.ts';
+import { apiRouter } from '../server/routes.ts';
+import { PresenceSummary, SpeakingMetrics } from '../server/types.ts';
+import { analyzeSpeakingMetrics } from '../src/utils/speakingAnalysis.ts';
 
 async function httpRequest(
   baseUrl: string,
@@ -110,9 +110,9 @@ async function runTests() {
 
   try {
     // 1. DB Initialization & Health Check
-    initDb();
-    assert.strictEqual(checkDbHealth(), true, 'Database health probe should return true');
-    console.log('✓ Test 1 Passed: SQLite database initialized, migrated, and healthy.');
+    await initDb();
+    assert.strictEqual(await checkDbHealth(), true, 'Database health probe should return true');
+    console.log('✓ Test 1 Passed: PostgreSQL database connected and healthy.');
 
     // 2. Password Hashing & Scrypt Verification
     const rawPass = 'IntroXSecure123';
@@ -129,7 +129,7 @@ async function runTests() {
     const userBId = `usr_test_b_${suffix}`;
     cleanupUsers.push(userAId, userBId);
 
-    const userA = createUser({
+    const userA = await createUser({
       id: userAId,
       email: `usera_${suffix}@introx.test`,
       passwordHash: hash1,
@@ -137,7 +137,7 @@ async function runTests() {
       roleTitle: 'Data Analyst',
       experienceLevel: 'Fresher',
     });
-    const userB = createUser({
+    const userB = await createUser({
       id: userBId,
       email: `userb_${suffix}@introx.test`,
       passwordHash: hash2,
@@ -146,31 +146,31 @@ async function runTests() {
       experienceLevel: 'Senior',
     });
 
-    assert.ok(getUserWithPasswordByEmail(`usera_${suffix}@introx.test`), 'User A should be queryable by email');
+    assert.ok(await getUserWithPasswordByEmail(`usera_${suffix}@introx.test`), 'User A should be queryable by email');
 
     const rawSessionToken = generateOpaqueToken(32);
     const sessionTokenHash = hashToken(rawSessionToken);
-    createAuthSession({
+    await createAuthSession({
       id: `as_test_${suffix}`,
       userId: userA.id,
       tokenHash: sessionTokenHash,
       expiresAt: new Date(Date.now() + 60_000).toISOString(),
     });
-    const authedUser = getAuthSessionUser(sessionTokenHash);
+    const authedUser = await getAuthSessionUser(sessionTokenHash);
     assert.strictEqual(authedUser?.id, userA.id, 'Session token must resolve User A');
-    deleteAuthSessionByTokenHash(sessionTokenHash);
-    assert.strictEqual(getAuthSessionUser(sessionTokenHash), null, 'Revoked session must resolve null');
+    await deleteAuthSessionByTokenHash(sessionTokenHash);
+    assert.strictEqual(await getAuthSessionUser(sessionTokenHash), null, 'Revoked session must resolve null');
 
     const resetRaw = generateOpaqueToken(24);
     const resetHash = hashToken(resetRaw);
-    createPasswordResetToken({
+    await createPasswordResetToken({
       id: `pr_test_${suffix}`,
       userId: userA.id,
       tokenHash: resetHash,
       expiresAt: new Date(Date.now() + 120_000).toISOString(),
     });
-    assert.strictEqual(verifyAndConsumePasswordResetToken(resetHash), userA.id, 'Reset token must resolve User A once');
-    assert.strictEqual(verifyAndConsumePasswordResetToken(resetHash), null, 'Used reset token must not replay');
+    assert.strictEqual(await verifyAndConsumePasswordResetToken(resetHash), userA.id, 'Reset token must resolve User A once');
+    assert.strictEqual(await verifyAndConsumePasswordResetToken(resetHash), null, 'Used reset token must not replay');
 
     // Real email validation checks (DNS MX + typo + disposable + reserved)
     const nonExistentEmailCheck = await verifyRealEmailAddress('nobody@nonexistent-domain-xyz-99999.com');
@@ -203,15 +203,15 @@ async function runTests() {
 
     // Email OTP DB helper check
     const otpCodeHash = hashToken(`verify:${userA.id}:482910`);
-    createEmailVerificationCode({
+    await createEmailVerificationCode({
       id: `ev_test_${suffix}`,
       userId: userA.id,
       codeHash: otpCodeHash,
       expiresAt: new Date(Date.now() + 120_000).toISOString(),
     });
-    assert.strictEqual(verifyAndConsumeEmailCode(userA.id, hashToken(`verify:${userA.id}:000000`)), false);
-    assert.strictEqual(verifyAndConsumeEmailCode(userA.id, otpCodeHash), true, 'Valid 6-digit OTP must verify');
-    assert.strictEqual(verifyAndConsumeEmailCode(userA.id, otpCodeHash), false, 'Used OTP must not replay');
+    assert.strictEqual(await verifyAndConsumeEmailCode(userA.id, hashToken(`verify:${userA.id}:000000`)), false);
+    assert.strictEqual(await verifyAndConsumeEmailCode(userA.id, otpCodeHash), true, 'Valid 6-digit OTP must verify');
+    assert.strictEqual(await verifyAndConsumeEmailCode(userA.id, otpCodeHash), false, 'Used OTP must not replay');
 
     console.log('✓ Test 3 Passed: User creation, auth session revocation, real email DNS/MX check, OTP & password reset verified.');
 
@@ -220,7 +220,7 @@ async function runTests() {
     const sessionBId = `sess_b_${suffix}`;
     cleanupSessions.push(sessionAId, sessionBId);
 
-    createSession(
+    await createSession(
       sessionAId,
       {
         jobTitle: 'Product Manager',
@@ -235,39 +235,39 @@ async function runTests() {
       userA.id
     );
 
-    createSession(
+    await createSession(
       sessionBId,
       {
         jobTitle: 'Backend Architect',
         experienceLevel: 'Senior',
         interviewType: 'Technical',
         difficulty: 'Hard',
-        skills: ['Distributed Systems', 'SQLite'],
+        skills: ['Distributed Systems', 'PostgreSQL'],
         numQuestions: 4,
         durationMinutes: 25,
         cameraMode: false,
         useResume: true,
-        resumeText: 'B.Tech CSE Fresher. Built React & Node.js Task Tracker and SQLite analytics CLI.',
+        resumeText: 'B.Tech CSE Fresher. Built React & Node.js Task Tracker and PostgreSQL analytics CLI.',
       },
       userB.id
     );
 
     // Verify resume fields persist & hydrate properly
-    const savedB = getSession(sessionBId, userB.id);
+    const savedB = await getSession(sessionBId, userB.id);
     assert.strictEqual(savedB?.useResume, true, 'useResume must persist as true');
     assert.ok(savedB?.resumeText?.includes('B.Tech CSE Fresher'), 'resumeText must persist');
 
     // Cross-user isolation checks at DB level
-    assert.strictEqual(getSession(sessionAId, userB.id), null, 'User B must NOT access User A session');
-    assert.strictEqual(getSession(sessionBId, userA.id), null, 'User A must NOT access User B session');
-    assert.strictEqual(deleteSession(sessionAId, userB.id).changes, 0, 'User B must NOT delete User A session');
+    assert.strictEqual(await getSession(sessionAId, userB.id), null, 'User B must NOT access User A session');
+    assert.strictEqual(await getSession(sessionBId, userA.id), null, 'User A must NOT access User B session');
+    assert.strictEqual((await deleteSession(sessionAId, userB.id)).changes, 0, 'User B must NOT delete User A session');
 
-    const userASessions = listSessions({ userId: userA.id });
+    const userASessions = await listSessions({ userId: userA.id });
     assert.strictEqual(userASessions.total, 1, 'User A should only see 1 session');
     assert.strictEqual(userASessions.sessions[0].id, sessionAId);
 
     const qId = `q_a_${suffix}`;
-    addQuestion({
+    await addQuestion({
       id: qId,
       sessionId: sessionAId,
       questionOrder: 1,
@@ -298,7 +298,7 @@ async function runTests() {
       inputSource: 'voice',
     };
 
-    updateQuestionAnswer(
+    await updateQuestionAnswer(
       qId,
       'In Q3 we aligned engineering and marketing around activation KPIs using a weighted scoring rubric.',
       new Date().toISOString(),
@@ -321,7 +321,7 @@ async function runTests() {
       sampleSpeakingMetrics
     );
 
-    completeSession(sessionAId, 86, 86, {
+    await completeSession(sessionAId, 86, 86, {
       sessionId: sessionAId,
       totalScore: 86,
       averageScore: 86,
@@ -346,7 +346,7 @@ async function runTests() {
       generatedAt: new Date().toISOString(),
     });
 
-    const completedA = getSession(sessionAId, userA.id);
+    const completedA = await getSession(sessionAId, userA.id);
     assert.strictEqual(completedA?.status, 'completed');
     assert.strictEqual(completedA?.questions?.[0].speakingMetrics?.wordsPerMinute, 135);
     assert.strictEqual(completedA?.speakingSummary?.averageClarityScore, 89);
@@ -366,8 +366,8 @@ async function runTests() {
       detectedProhibitedObjects: ['cell phone'],
       feedbackNotes: ['Consistent centered framing maintained throughout the interview.'],
     };
-    savePresenceSummary(sessionAId, presencePayload);
-    const hydratedPresence = getPresenceSummary(sessionAId);
+    await savePresenceSummary(sessionAId, presencePayload);
+    const hydratedPresence = await getPresenceSummary(sessionAId);
     assert.strictEqual(hydratedPresence?.centeringScore, 88, 'centeringScore must persist losslessly');
     assert.strictEqual(hydratedPresence?.outOfFrameCount, 1, 'outOfFrameCount must persist losslessly');
     assert.strictEqual(hydratedPresence?.multipleFacesCount, 1, 'multipleFacesCount must persist losslessly');
@@ -403,8 +403,8 @@ async function runTests() {
     });
     assert.strictEqual(cleanLikeCheck.fillerWordCount, 0, 'Must not false-positive on normal "like" or "right"');
 
-    const summaryA = getPerformanceSummary(userA.id);
-    const summaryB = getPerformanceSummary(userB.id);
+    const summaryA = await getPerformanceSummary(userA.id);
+    const summaryB = await getPerformanceSummary(userB.id);
     assert.strictEqual(summaryA.totalInterviews, 1);
     assert.strictEqual(summaryA.avgOverallScore, 86);
     assert.strictEqual(summaryB.totalInterviews, 0, 'User B summary must remain strictly isolated');
@@ -481,14 +481,14 @@ async function runTests() {
       const otpUserId = `usr_otp_http_${suffix}`;
       const otpUserEmail = `otp_http_${suffix}@introx.test`;
       cleanupUsers.push(otpUserId);
-      createUser({
+      await createUser({
         id: otpUserId,
         email: otpUserEmail,
         passwordHash: hash1,
         fullName: 'OTP HTTP Candidate',
         emailVerified: false,
       });
-      createEmailVerificationCode({
+      await createEmailVerificationCode({
         id: `ev_http_${suffix}`,
         userId: otpUserId,
         codeHash: hashToken(`verify:${otpUserId}:654321`),
@@ -550,7 +550,7 @@ async function runTests() {
       // Create DB session owned by HTTP User A, verify User B receives 404
       const ownedSessionId = `sess_http_${suffix}`;
       cleanupSessions.push(ownedSessionId);
-      createSession(
+      await createSession(
         ownedSessionId,
         {
           jobTitle: 'UX Researcher',
@@ -677,7 +677,7 @@ async function runTests() {
       assert.strictEqual(emptyPrepAsk.status, 400, 'Empty question on /api/ai/prep-ask must return 400');
 
       // Test Prep AI DB persistence & user isolation
-      const prepUserSaved = addPrepMessage({
+      const prepUserSaved = await addPrepMessage({
         id: `prep_db_a_${suffix}`,
         userId: regA.json.user.id,
         role: 'user',
@@ -685,7 +685,7 @@ async function runTests() {
         company: 'Google',
         targetRole: 'Software Engineer',
       });
-      const prepAssistantSaved = addPrepMessage({
+      const prepAssistantSaved = await addPrepMessage({
         id: `prep_db_b_${suffix}`,
         userId: regA.json.user.id,
         role: 'assistant',
@@ -711,7 +711,7 @@ async function runTests() {
       });
       assert.strictEqual(prepUserSaved.role, 'user');
       assert.strictEqual(prepAssistantSaved.role, 'assistant');
-      assert.strictEqual(listPrepMessages(regB.json.user.id).length, 0, 'Prep history must be isolated per user');
+      assert.strictEqual((await listPrepMessages(regB.json.user.id)).length, 0, 'Prep history must be isolated per user');
       const prepHistRes = await httpRequest(baseUrl, 'GET', '/api/ai/prep-history', { headers: authHeader });
       assert.strictEqual(prepHistRes.status, 200);
       assert.strictEqual(prepHistRes.json?.messages?.length, 2);
@@ -722,7 +722,7 @@ async function runTests() {
 
       const clearPrepRes = await httpRequest(baseUrl, 'DELETE', '/api/ai/prep-history', { headers: authHeader });
       assert.strictEqual(clearPrepRes.status, 200);
-      assert.strictEqual(listPrepMessages(regA.json.user.id).length, 0, 'DELETE /api/ai/prep-history must clear user messages');
+      assert.strictEqual((await listPrepMessages(regA.json.user.id)).length, 0, 'DELETE /api/ai/prep-history must clear user messages');
 
       await httpRequest(baseUrl, 'POST', '/api/auth/logout', { headers: authHeader });
 
@@ -739,14 +739,14 @@ async function runTests() {
     // Cleanup all test sessions & users
     for (const sid of cleanupSessions) {
       try {
-        deleteSession(sid);
+        await deleteSession(sid);
       } catch {
         // ignore
       }
     }
     for (const uid of cleanupUsers) {
       try {
-        deleteUser(uid);
+        await deleteUser(uid);
       } catch {
         // ignore
       }

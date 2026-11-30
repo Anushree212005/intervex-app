@@ -24,6 +24,7 @@ export interface User {
   experienceLevel?: ExperienceLevel | null;
   bio?: string | null;
   preferences: UserPreferences;
+  authProvider?: 'google' | 'password';
   createdAt: string;
   updatedAt: string;
 }

@@ -12,7 +12,9 @@ import { LandingPage } from './components/LandingPage';
 import { AuthViews, AuthMode } from './components/AuthViews';
 import { ProfileView } from './components/ProfileView';
 import { PrepAssistant } from './components/PrepAssistant';
+import { onAuthStateChanged } from 'firebase/auth';
 import { api, setUnauthorizedHandler } from './services/api';
+import { auth } from './services/firebase';
 import { storage } from './utils/storage';
 import {
   Session,
@@ -110,10 +112,12 @@ export default function App() {
     return () => setUnauthorizedHandler(null);
   }, []);
 
-  // Bootstrap authentication state from HTTP-only session cookie
+  // Bootstrap authentication state from Firebase Auth or HTTP-only session cookie
   useEffect(() => {
     let mounted = true;
-    (async () => {
+    let bootstrapped = false;
+
+    const hydrateUser = async () => {
       try {
         const res = await api.getMe();
         if (!mounted) return;
@@ -129,10 +133,18 @@ export default function App() {
       } finally {
         if (mounted) setAuthChecked(true);
       }
-    })();
+    };
+
+    const unsubscribe = onAuthStateChanged(auth, () => {
+      if (!bootstrapped) {
+        bootstrapped = true;
+        hydrateUser();
+      }
+    });
 
     return () => {
       mounted = false;
+      unsubscribe();
     };
   }, []);
 

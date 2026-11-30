@@ -12,7 +12,7 @@ import {
   Difficulty,
   ExperienceLevel,
 } from './types.js';
-import { getSetting, setSetting, getPresenceSummary } from './db.js';
+import { getSetting, setSetting, getPresenceSummary } from './db.ts';
 
 const OBSOLETE_GEMINI_MODELS = new Set([
   'gemini-flash-latest',
@@ -97,11 +97,14 @@ export function formatAIErrorMessage(raw: string): string {
   return raw;
 }
 
-export function getActiveAIConfig(): AIProviderConfig {
-  const dbProvider = getSetting('ai_provider');
-  const dbBaseUrl = getSetting('ai_base_url');
-  let dbModel = getSetting('ai_model');
-  const dbApiKey = getSetting('ai_api_key');
+export async function getActiveAIConfig(): Promise<AIProviderConfig> {
+  const [dbProvider, dbBaseUrl, rawDbModel, dbApiKey] = await Promise.all([
+    getSetting('ai_provider'),
+    getSetting('ai_base_url'),
+    getSetting('ai_model'),
+    getSetting('ai_api_key'),
+  ]);
+  let dbModel = rawDbModel;
 
   const hasEnvGemini = isValidApiKey(process.env.GEMINI_API_KEY);
   const provider = (dbProvider || (hasEnvGemini ? 'gemini' : 'local')) as 'local' | 'gemini';
@@ -142,7 +145,7 @@ function extractJSON<T>(raw: string): T {
 
 // Dispatch prompt to the active AI provider
 async function callLLM(prompt: string, systemPrompt?: string): Promise<string> {
-  const config = getActiveAIConfig();
+  const config = await getActiveAIConfig();
 
   if (config.provider === 'gemini') {
     const apiKey = config.apiKey || process.env.GEMINI_API_KEY;
@@ -198,7 +201,7 @@ async function callLLM(prompt: string, systemPrompt?: string): Promise<string> {
             `Model ${m} call timed out after ${Math.round(timeoutMs / 1000)}s`
           );
           if (m !== config.model) {
-            setSetting('ai_model', m);
+            await setSetting('ai_model', m);
           }
           return resultText;
         } catch (err: any) {
@@ -308,7 +311,7 @@ export async function checkAIHealth(): Promise<{
   latencyMs?: number;
   message: string;
 }> {
-  const config = getActiveAIConfig();
+  const config = await getActiveAIConfig();
   const startTime = Date.now();
 
   if (config.provider === 'gemini') {
@@ -362,7 +365,7 @@ export async function checkAIHealth(): Promise<{
 
         // If fallback was needed, persist it to avoid repeating slow attempts
         if (testModel !== config.model) {
-          setSetting('ai_model', testModel);
+          await setSetting('ai_model', testModel);
         }
 
         return {
@@ -894,14 +897,14 @@ Respond strictly in JSON format:
       { week: 3, focus: 'Edge Cases & Trade-offs', actionItems: ['Explore alternative solutions for common domain problems', 'Mock interview with strict timers'] },
       { week: 4, focus: 'Full Simulation & Polish', actionItems: ['Complete two 30-minute timed mock interviews', 'Review final critique and refine closing questions'] },
     ],
-    presenceSummary: getPresenceSummary(session.id),
+    presenceSummary: await getPresenceSummary(session.id),
     generatedAt: new Date().toISOString(),
   };
 }
 
 // 4. Multimodal AI Facial Expression & Presence Analysis
 export async function analyzeFacialFrame(base64Image: string): Promise<FacialAnalysisResult> {
-  const config = getActiveAIConfig();
+  const config = await getActiveAIConfig();
   const now = new Date().toISOString();
 
   // Clean data URL prefix if present
@@ -1014,7 +1017,7 @@ export async function transcribeAudio(params: {
   base64Audio: string;
   mimeType: string;
 }): Promise<{ transcript: string }> {
-  const config = getActiveAIConfig();
+  const config = await getActiveAIConfig();
   const apiKey = config.apiKey || process.env.GEMINI_API_KEY;
   if (!isValidApiKey(apiKey)) {
     throw new Error(
@@ -1110,7 +1113,7 @@ Rules:
 
 // 6. Extract Plain Text from Uploaded PDF Resume
 export async function extractResumeTextFromPdf(base64Pdf: string): Promise<{ text: string }> {
-  const config = getActiveAIConfig();
+  const config = await getActiveAIConfig();
   const apiKey = config.apiKey || process.env.GEMINI_API_KEY;
   if (!isValidApiKey(apiKey)) {
     throw new Error(
