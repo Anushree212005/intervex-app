@@ -1,0 +1,63 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "User profile and preferences",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 255 },
+        "fullName": { "type": "string", "maxLength": 120 },
+        "roleTitle": { "type": "string", "maxLength": 120 },
+        "experienceLevel": { "type": "string", "maxLength": 50 },
+        "bio": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "maxLength": 50 }
+      },
+      "required": ["id", "email", "fullName"]
+    },
+    "InterviewSession": {
+      "title": "InterviewSession",
+      "description": "User interview session configuration and status",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "jobTitle": { "type": "string", "maxLength": 120 },
+        "experienceLevel": { "type": "string", "maxLength": 50 },
+        "interviewType": { "type": "string", "maxLength": 50 },
+        "difficulty": { "type": "string", "maxLength": 50 },
+        "status": { "type": "string", "maxLength": 50 },
+        "createdAt": { "type": "string", "maxLength": 50 }
+      },
+      "required": ["id", "userId", "jobTitle", "status"]
+    },
+    "PrepMessage": {
+      "title": "PrepMessage",
+      "description": "Prep AI chat history message",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "maxLength": 20 },
+        "promptText": { "type": "string", "maxLength": 2000 },
+        "company": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "maxLength": 50 }
+      },
+      "required": ["id", "userId", "role", "promptText"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "User",
+      "description": "User profile documents"
+    },
+    "/sessions/{sessionId}": {
+      "schema": "InterviewSession",
+      "description": "Interview session documents"
+    },
+    "/prep_messages/{messageId}": {
+      "schema": "PrepMessage",
+      "description": "Prep AI chat history messages"
+    }
+  }
+}

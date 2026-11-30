@@ -1,0 +1,6 @@
+{
+  "name": "IntroX - AI Virtual Interview Preparation",
+  "description": "AI-powered virtual interview preparation platform supporting any job role with dynamic question generation, speech & text response, instant evaluation, and actionable performance reports.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
