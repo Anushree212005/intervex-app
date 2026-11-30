@@ -285,12 +285,15 @@ export const InterviewSession: React.FC<InterviewSessionProps> = ({
   const currentQuestion: QuestionData | undefined = questions[currentQuestionIndex];
   const isLastQuestion = currentQuestionIndex >= session.numQuestions - 1;
 
-  // Session timer countdown
+  // Session timer countdown with auto-finish when time expires
   useEffect(() => {
     const timer = setInterval(() => {
       setTotalSecondsLeft((prev) => {
         if (prev <= 1) {
           clearInterval(timer);
+          setTimeout(() => {
+            handleFinishEarly();
+          }, 100);
           return 0;
         }
         return prev - 1;
@@ -299,7 +302,7 @@ export const InterviewSession: React.FC<InterviewSessionProps> = ({
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [currentQuestionIndex]);
+  }, []);
 
   // Manage Camera on/off based on cameraModeActive (auto-attempt once after permission check)
   useEffect(() => {
@@ -476,7 +479,8 @@ export const InterviewSession: React.FC<InterviewSessionProps> = ({
       return;
     }
 
-    if (questions.length >= session.numQuestions) {
+    // Strict check: if we have reached or exceeded session.numQuestions, finish the interview
+    if (currentQuestionIndex + 1 >= session.numQuestions || questions.length >= session.numQuestions) {
       await persistPresenceIfAvailable();
       stopCamera();
       onFinishSession();
